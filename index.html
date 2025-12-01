@@ -101,41 +101,7 @@
         .ranking-row-high { background-color: rgba(16, 185, 129, 0.1) !important; }
         .ranking-row-mid { background-color: rgba(59, 130, 246, 0.1) !important; }
         .ranking-row-low { background-color: rgba(239, 68, 68, 0.1) !important; }
-
-/* Indicadores de status */
-.status-connected { color: #10b981 !important; }
-.status-connecting { color: #f59e0b !important; }
-.status-error { color: #ef4444 !important; }
-
-/* Animações de carregamento melhoradas */
-.loading-pulse {
-    animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-.card-loading {
-    background: linear-gradient(90deg, #0b0e14 25%, #151a23 50%, #0b0e14 75%);
-    background-size: 200% 100%;
-    animation: loading 1.5s infinite;
-}
-
-@keyframes loading {
-    0% { background-position: 200% 0; }
-    100% { background-position: -200% 0; }
-}
-
-/* Tooltips de performance */
-.perf-tooltip {
-    position: absolute;
-    background: #1f2937;
-    border: 1px solid #374151;
-    padding: 4px 8px;
-    border-radius: 4px;
-    font-size: 10px;
-    z-index: 1000;
-    pointer-events: none;
-}    
-
-</style>
+    </style>
 </head>
 <body class="antialiased min-h-screen flex flex-col font-sans selection:bg-brand-500 selection:text-white">
 
@@ -471,357 +437,32 @@
     </template>
 
     <script>
-const BINANCE_REST = "https://api.binance.com/api/v3/klines";
-const BINANCE_WS = "wss://stream.binance.com:9443/ws";
-
-// NOVAS CONSTANTES ADICIONADAS
-const EXCHANGES = {
-    binance: {
-        name: 'Binance',
-        rest: 'https://api.binance.com/api/v3',
-        ws: 'wss://stream.binance.com:9443/ws',
-        enabled: true,
-        weight: 1
-    },
-    kucoin: {
-        name: 'KuCoin', 
-        rest: 'https://api.kucoin.com/api/v1',
-        ws: 'wss://ws-api.kucoin.com/endpoint',
-        enabled: false,
-        weight: 2
-    }
-};
-
-const CACHE_CONFIG = {
-    dbName: 'CryptoHolderCache',
-    version: 3,
-    maxAge: 60000,
-    ohlcMaxAge: 300000
-};
-
-// =============================================================================
-// SISTEMA DE CACHE INTELIGENTE
-// =============================================================================
-
-App.CacheEngine = {
-    db: null,
-    
-    init: function() {
-        return new Promise((resolve, reject) => {
-            const request = indexedDB.open(CACHE_CONFIG.dbName, CACHE_CONFIG.version);
-            
-            request.onerror = () => {
-                console.error('Erro ao abrir IndexedDB:', request.error);
-                reject(request.error);
-            };
-            
-            request.onsuccess = () => {
-                this.db = request.result;
-                console.log('✅ Cache IndexedDB inicializado');
-                resolve(this.db);
-            };
-            
-            request.onupgradeneeded = (event) => {
-                const db = event.target.result;
-                
-                if (!db.objectStoreNames.contains('marketData')) {
-                    const store = db.createObjectStore('marketData', { keyPath: 'symbol' });
-                    store.createIndex('timestamp', 'timestamp', { unique: false });
-                }
-                
-                if (!db.objectStoreNames.contains('ohlcData')) {
-                    const store = db.createObjectStore('ohlcData', { keyPath: ['symbol', 'timeframe', 'time'] });
-                    store.createIndex('symbol_timeframe', ['symbol', 'timeframe'], { unique: false });
-                }
-                
-                if (!db.objectStoreNames.contains('appState')) {
-                    db.createObjectStore('appState', { keyPath: 'key' });
-                }
-                
-                console.log('🔄 Estrutura do cache criada/atualizada');
-            };
-        });
-    },
-    
-    storeMarketData: function(symbol, data) {
-        if (!this.db) return Promise.resolve();
-        
-        return new Promise((resolve, reject) => {
-            const transaction = this.db.transaction(['marketData'], 'readwrite');
-            const store = transaction.objectStore('marketData');
-            
-            const record = {
-                symbol: symbol.toLowerCase(),
-                data: data,
-                timestamp: Date.now()
-            };
-            
-            const request = store.put(record);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
-        });
-    },
-    
-    getCachedMarketData: function(symbol, maxAge = CACHE_CONFIG.maxAge) {
-        if (!this.db) return Promise.resolve(null);
-        
-        return new Promise((resolve, reject) => {
-            const transaction = this.db.transaction(['marketData'], 'readonly');
-            const store = transaction.objectStore('marketData');
-            const request = store.get(symbol.toLowerCase());
-            
-            request.onsuccess = () => {
-                if (request.result && (Date.now() - request.result.timestamp < maxAge)) {
-                    resolve(request.result.data);
-                } else {
-                    resolve(null);
-                }
-            };
-            
-            request.onerror = () => {
-                console.warn('Erro ao acessar cache:', request.error);
-                resolve(null);
-            };
-        });
-    },
-    
-    storeOHLCData: function(symbol, timeframe, ohlcData) {
-        if (!this.db) return Promise.resolve();
-        
-        return new Promise((resolve, reject) => {
-            const transaction = this.db.transaction(['ohlcData'], 'readwrite');
-            const store = transaction.objectStore('ohlcData');
-            
-            const clearRequest = store.index('symbol_timeframe')
-                .openCursor(IDBKeyRange.only([symbol, timeframe]));
-                
-            clearRequest.onsuccess = function(event) {
-                const cursor = event.target.result;
-                if (cursor) {
-                    cursor.delete();
-                    cursor.continue();
-                } else {
-                    const promises = ohlcData.map(candle => {
-                        const record = {
-                            symbol: symbol.toLowerCase(),
-                            timeframe: timeframe,
-                            time: candle.time,
-                            data: candle
-                        };
-                        return store.add(record);
-                    });
-                    
-                    Promise.all(promises).then(resolve).catch(reject);
-                }
-            };
-            
-            clearRequest.onerror = () => reject(clearRequest.error);
-        });
-    },
-    
-    getCachedOHLCData: function(symbol, timeframe, maxAge = CACHE_CONFIG.ohlcMaxAge) {
-        if (!this.db) return Promise.resolve(null);
-        
-        return new Promise((resolve, reject) => {
-            const transaction = this.db.transaction(['ohlcData'], 'readonly');
-            const store = transaction.objectStore('ohlcData');
-            const index = store.index('symbol_timeframe');
-            const request = index.getAll(IDBKeyRange.only([symbol, timeframe]));
-            
-            request.onsuccess = () => {
-                if (request.result.length > 0) {
-                    const ohlcData = request.result.map(r => r.data).sort((a, b) => a.time - b.time);
-                    resolve(ohlcData);
-                } else {
-                    resolve(null);
-                }
-            };
-            
-            request.onerror = () => {
-                console.warn('Erro ao acessar cache OHLC:', request.error);
-                resolve(null);
-            };
-        });
-    },
-    
-    cleanup: function() {
-        if (!this.db) return;
-        
-        const transaction = this.db.transaction(['marketData', 'ohlcData'], 'readwrite');
-        const marketStore = transaction.objectStore('marketData');
-        const ohlcStore = transaction.objectStore('ohlcData');
-        
-        const marketCursor = marketStore.openCursor();
-        marketCursor.onsuccess = function(event) {
-            const cursor = event.target.result;
-            if (cursor) {
-                if (Date.now() - cursor.value.timestamp > CACHE_CONFIG.maxAge * 10) {
-                    cursor.delete();
-                }
-                cursor.continue();
-            }
-        };
-        
-        const weekAgo = Date.now() - (7 * 24 * 60 * 60 * 1000);
-        const ohlcCursor = ohlcStore.openCursor();
-        ohlcCursor.onsuccess = function(event) {
-            const cursor = event.target.result;
-            if (cursor) {
-                if (cursor.value.data.time < weekAgo) {
-                    cursor.delete();
-                }
-                cursor.continue();
-            }
-        };
-        
-        console.log('🧹 Limpeza do cache executada');
-    }
-};
-
-// =============================================================================
-// GERENCIADOR MULTI-EXCHANGE
-// =============================================================================
-
-App.ExchangeManager = {
-    currentProvider: 'binance',
-    providerHealth: {},
-    
-    fetchMultiExchange: async function(symbol) {
-        const providers = Object.values(EXCHANGES).filter(p => p.enabled);
-        const promises = providers.map(provider => 
-            this.fetchFromProvider(provider, symbol)
-                .then(data => ({
-                    provider: provider.name,
-                    data,
-                    success: true,
-                    timestamp: Date.now()
-                }))
-                .catch(error => ({
-                    provider: provider.name,
-                    error,
-                    success: false,
-                    timestamp: Date.now()
-                }))
-        );
-        
-        return Promise.race(promises.map(p => 
-            p.then(result => {
-                if (result.success) {
-                    this.recordProviderHealth(result.provider, true);
-                    return result;
-                }
-                throw new Error(`Provider ${result.provider} failed`);
-            }).catch(error => ({ error, success: false }))
-        )).then(result => {
-            if (result.success) {
-                return this.normalizeData(result.provider, result.data, symbol);
-            }
-            return Promise.allSettled(promises)
-                .then(results => {
-                    const successful = results.find(r => 
-                        r.status === 'fulfilled' && r.value.success
-                    );
-                    return successful ? 
-                        this.normalizeData(successful.value.provider, successful.value.data, symbol) : 
-                        null;
-                });
-        });
-    },
-    
-    fetchFromProvider: async function(provider, symbol) {
-        const endpoints = {
-            binance: `${provider.rest}/ticker/24hr?symbol=${symbol}`,
-            kucoin: `${provider.rest}/market/stats?symbol=${symbol}-USDT`
-        };
-        
-        if (!endpoints[provider.name]) {
-            throw new Error(`Provedor ${provider.name} não suportado`);
-        }
-        
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-        
-        try {
-            const response = await fetch(endpoints[provider.name], {
-                signal: controller.signal
-            });
-            
-            clearTimeout(timeout);
-            
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            
-            return await response.json();
-        } catch (error) {
-            clearTimeout(timeout);
-            this.recordProviderHealth(provider.name, false);
-            throw error;
-        }
-    },
-    
-    normalizeData: function(provider, data, symbol) {
-        const normalizers = {
-            binance: (data) => ({
-                symbol: data.symbol,
-                lastPrice: parseFloat(data.lastPrice),
-                priceChangePercent: parseFloat(data.priceChangePercent),
-                highPrice: parseFloat(data.highPrice),
-                lowPrice: parseFloat(data.lowPrice),
-                volume: parseFloat(data.volume),
-                quoteVolume: parseFloat(data.quoteVolume),
-                provider: 'binance'
-            }),
-            
-            kucoin: (data) => ({
-                symbol: symbol,
-                lastPrice: parseFloat(data.data.last),
-                priceChangePercent: parseFloat(data.data.changeRate) * 100,
-                highPrice: parseFloat(data.data.high),
-                lowPrice: parseFloat(data.data.low),
-                volume: parseFloat(data.data.vol),
-                quoteVolume: parseFloat(data.data.volValue),
-                provider: 'kucoin'
-            })
-        };
-        
-        return normalizers[provider] ? normalizers[provider](data) : null;
-    },
-    
-    recordProviderHealth: function(provider, success) {
-        if (!this.providerHealth[provider]) {
-            this.providerHealth[provider] = { requests: 0, successes: 0 };
-        }
-        
-        this.providerHealth[provider].requests++;
-        if (success) this.providerHealth[provider].successes++;
-        
-        const health = this.providerHealth[provider];
-        health.successRate = health.successes / health.requests;
-        
-        console.log(`📊 Saúde ${provider}: ${(health.successRate * 100).toFixed(1)}%`);
-    },
-    
-    getBestProvider: function() {
-        const providers = Object.entries(this.providerHealth)
-            .filter(([_, health]) => health.requests > 5)
-            .sort((a, b) => b[1].successRate - a[1].successRate);
-            
-        return providers.length > 0 ? providers[0][0] : 'binance';
-    }
-};
+        const BINANCE_REST = "https://api.binance.com/api/v3/klines";
+        const BINANCE_WS = "wss://stream.binance.com:9443/ws/!ticker@arr";
 
         const App = {
-            State: {
-                tokens: JSON.parse(localStorage.getItem('holder_tokens')) || ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'ADAUSDT', 'XRPUSDT', 'DOTUSDT', 'LINKUSDT', 'LTCUSDT', 'BCHUSDT'],
-                alerts: JSON.parse(localStorage.getItem('holder_alerts')) || [],
-                trades: JSON.parse(localStorage.getItem('holder_trades')) || [],
-                ws: null, charts: {}, activeCard: null,
-                settings: JSON.parse(localStorage.getItem('holder_settings')) || { autoRefresh: true, refreshInterval: 60, alertSounds: true, defaultTimeframe: '1h' },
-                marketData: {}, ohlcData: {}, indicatorsData: {}, fiboData: {},
-                timeframes: ["1m","3m","5m","15m","1h","4h","1d","1w"],
-                currentPeriod: "24h"
-            },
+    State: {
+        tokens: JSON.parse(localStorage.getItem('holder_tokens')) || ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'ADAUSDT', 'XRPUSDT', 'DOTUSDT', 'LINKUSDT', 'LTCUSDT', 'BCHUSDT'],
+        alerts: JSON.parse(localStorage.getItem('holder_alerts')) || [],
+        trades: JSON.parse(localStorage.getItem('holder_trades')) || [],
+        ws: null, charts: {}, activeCard: null,
+        settings: JSON.parse(localStorage.getItem('holder_settings')) || { autoRefresh: true, refreshInterval: 60, alertSounds: true, defaultTimeframe: '1h' },
+        marketData: {}, ohlcData: {}, indicatorsData: {}, fiboData: {},
+        // Timeframes otimizados: apenas os essenciais para análise holder
+        timeframes: ["1h", "4h", "1d"], // Reduzido de 8 para 3 timeframes
+        currentPeriod: "24h",
+        
+        // Configuração de performance
+        perfConfig: {
+            candlesPerTF: 100, // Reduzido de 500 para 100
+            maxConcurrentRequests: 3, // Limite de concorrência
+            incrementalUpdateInterval: 30000 // 30 segundos ao invés de 15
+        },
+        
+        // Cache persistente
+        cacheVersion: "v1.2",
+        cacheTTL: 3600000 // 1 hora em ms
+    },
 
             // 1. LIBRARY: Conteúdo educacional para Holder PROFISSIONAL
             Library: {
@@ -1253,318 +894,263 @@ App.ExchangeManager = {
 
             // 2. CORE ENGINE PROFISSIONAL
             Core: {
-                init: async function() {
-    try {
-        console.time('Inicialização completa');
-        
-        // 1. Inicializar sistemas básicos primeiro
-        App.UI.tooltips();
-        App.UI.grid();
-        
-        // 2. Inicializar cache
-        await App.CacheEngine.init();
-        
-        // 3. Carregar dados básicos RÁPIDO
-        await this.loadBasicDataFast();
-        
-        // 4. Iniciar WebSocket em paralelo
-        this.startOptimizedWebSocket();
-        
-        // 5. Carregar dados detalhados em background
-        this.loadDetailedDataBackground();
-        
-        // 6. Iniciar sistemas auxiliares
-        this.startAuxiliarySystems();
-        
-        console.timeEnd('Inicialização completa');
-        
-        document.getElementById('last-update').innerText = new Date().toLocaleTimeString();
-        
-    } catch (error) {
-        console.error('❌ Erro na inicialização:', error);
-        // Fallback: usar método antigo
-        await this.fallbackInitialization();
-    }
-},
-
-// Carregamento rápido de dados básicos
-loadBasicDataFast: async function() {
-    console.time('Carregamento básico');
+                init: async () => {
+    App.UI.tooltips();
     
-    const batchSize = 3;
-    const tokens = App.State.tokens;
+    // 1. Carregar cache persistente primeiro (se existir)
+    await App.Core.loadPersistentCache();
     
-    for (let i = 0; i < tokens.length; i += batchSize) {
-        const batch = tokens.slice(i, i + batchSize);
-        const promises = batch.map(symbol => this.loadSingleTokenFast(symbol));
-        
-        await Promise.allSettled(promises);
-        
-        if (i + batchSize < tokens.length) {
-            await this.delay(200);
-        }
-    }
+    // 2. Iniciar WebSocket (tempo real)
+    await App.Core.startWebSocket();
     
-    console.timeEnd('Carregamento básico');
-},
-
-// Carregamento rápido de token individual
-loadSingleTokenFast: async function(symbol) {
-    try {
-        // 1. Tentar cache primeiro
-        const cachedData = await App.CacheEngine.getCachedMarketData(symbol);
-        if (cachedData) {
-            App.State.marketData[symbol.toLowerCase()] = cachedData;
-            App.UI.updateTokenCard(symbol);
-            return { symbol, source: 'cache', success: true };
-        }
-        
-        // 2. Buscar da API
-        const apiData = await App.ExchangeManager.fetchMultiExchange(symbol);
-        if (apiData) {
-            App.State.marketData[symbol.toLowerCase()] = apiData;
+    // 3. Carregar dados OHLC de forma otimizada
+    await App.Core.optimizedPreloadOHLC();
+    
+    // 4. Inicializar UI
+    App.UI.grid(); 
+    App.UI.tables(); 
+    
+    // 5. Configurar listeners de período
+    document.querySelectorAll('.period-btn').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const period = this.getAttribute('data-period');
+            App.State.currentPeriod = period;
+            App.UI.tables();
             
-            // Atualizar cache
-            App.CacheEngine.storeMarketData(symbol, apiData);
-            
-            App.UI.updateTokenCard(symbol);
-            return { symbol, source: 'api', success: true };
-        }
-        
-        return { symbol, source: 'none', success: false };
-        
-    } catch (error) {
-        console.warn(`⚠️ Erro carregando ${symbol}:`, error);
-        return { symbol, source: 'error', success: false, error };
-    }
-},
-
-// WebSocket otimizado
-startOptimizedWebSocket: function() {
-    if (App.State.ws) {
-        App.State.ws.close();
-    }
-    
-    const symbols = App.State.tokens.map(t => t.toLowerCase());
-    if (symbols.length === 0) return;
-    
-    const streamName = symbols.map(s => `${s}@ticker`).join('/');
-    const wsUrl = `${EXCHANGES.binance.ws}/${streamName}`;
-    
-    console.log(`🔌 Conectando WebSocket: ${symbols.length} tokens`);
-    
-    const ws = new WebSocket(wsUrl);
-    
-    ws.onopen = () => {
-        console.log('✅ WebSocket conectado');
-        document.getElementById('last-update').innerHTML = 
-            `<span class="text-green-500">●</span> ${new Date().toLocaleTimeString()}`;
-    };
-    
-    ws.onerror = (error) => {
-        console.error('❌ Erro WebSocket:', error);
-        document.getElementById('last-update').innerHTML = 
-            `<span class="text-red-500">●</span> ${new Date().toLocaleTimeString()}`;
-    };
-    
-    ws.onclose = () => {
-        console.log('🔌 WebSocket fechado, reconectando...');
-        setTimeout(() => this.startOptimizedWebSocket(), 3000);
-    };
-    
-    ws.onmessage = (event) => {
-        try {
-            const data = JSON.parse(event.data);
-            this.processWebSocketUpdate(data);
-        } catch (error) {
-            console.error('Erro processando mensagem WebSocket:', error);
-        }
-    };
-    
-    App.State.ws = ws;
-},
-
-// Processar atualização do WebSocket
-processWebSocketUpdate: function(data) {
-    if (!data || !data.s) return;
-    
-    const symbol = data.s.toUpperCase();
-    const symbolLower = symbol.toLowerCase();
-    
-    App.State.marketData[symbolLower] = {
-        symbol: symbolLower,
-        lastPrice: parseFloat(data.c),
-        priceChangePercent: parseFloat(data.P),
-        highPrice: parseFloat(data.h),
-        lowPrice: parseFloat(data.l),
-        volume: parseFloat(data.v),
-        provider: 'binance',
-        timestamp: Date.now()
-    };
-    
-    App.CacheEngine.storeMarketData(symbol, App.State.marketData[symbolLower]);
-    
-    if (this.isElementInViewport(symbol)) {
-        App.UI.updateTokenCard(symbol);
-    }
-    
-    App.Alerts.checkAlerts(symbol, parseFloat(data.c));
-},
-
-// Carregar dados detalhados em background
-loadDetailedDataBackground: function() {
-    console.log('🔄 Iniciando carregamento em background...');
-    
-    App.State.tokens.forEach((symbol, index) => {
-        setTimeout(() => {
-            this.loadTokenOHLCBackground(symbol);
-        }, index * 800);
+            document.querySelectorAll('.period-btn').forEach(b => {
+                b.classList.remove('bg-brand-500', 'text-white');
+                b.classList.add('bg-dark-700', 'text-gray-400');
+            });
+            this.classList.remove('bg-dark-700', 'text-gray-400');
+            this.classList.add('bg-brand-500', 'text-white');
+        });
     });
-},
-
-// Carregar OHLC em background
-loadTokenOHLCBackground: async function(symbol) {
-    try {
-        for (const tf of App.State.timeframes) {
-            const cachedOHLC = await App.CacheEngine.getCachedOHLCData(symbol, tf);
-            
-            if (cachedOHLC && cachedOHLC.length > 0) {
-                if (!App.State.ohlcData[symbol]) App.State.ohlcData[symbol] = {};
-                App.State.ohlcData[symbol][tf] = cachedOHLC;
-                App.Indicators.updateIndicators(symbol.toLowerCase(), tf);
-            } else {
-                const ohlcData = await this.fetchOHLC(symbol, tf, 100);
-                if (ohlcData.length > 0) {
-                    if (!App.State.ohlcData[symbol]) App.State.ohlcData[symbol] = {};
-                    App.State.ohlcData[symbol][tf] = ohlcData;
-                    
-                    App.CacheEngine.storeOHLCData(symbol, tf, ohlcData);
-                    App.Indicators.updateIndicators(symbol.toLowerCase(), tf);
-                }
-            }
-        }
-        
-        App.Analysis.genText(symbol, "1h");
-        App.Fibonacci.analyze(symbol.toLowerCase(), "1h");
-        
-    } catch (error) {
-        console.warn(`Erro carregando OHLC para ${symbol}:`, error);
-    }
-},
-
-// Sistemas auxiliares
-startAuxiliarySystems: function() {
+    
+    // 6. Timer de auto-refresh (só atualiza incrementalmente)
     setInterval(() => { 
         let e = document.getElementById('countdown'), v = +e.innerText.replace('s',''); 
         e.innerText = (v <= 0 ? App.State.settings.refreshInterval : v - 1) + 's'; 
-        if (v <= 0 && App.State.settings.autoRefresh) this.refreshData(); 
+        if (v <= 0 && App.State.settings.autoRefresh) App.Core.incrementalRefreshData(); 
     }, 1000);
     
+    // 7. Timer de atualização incremental (mais lento)
     setInterval(() => {
         App.State.tokens.forEach(symbol => {
             App.State.timeframes.forEach(tf => { 
-                this.incrementalUpdateOHLC(symbol, tf); 
+                App.Core.incrementalUpdateOHLC(symbol, tf); 
             });
         });
-    }, 20000);
+    }, App.State.perfConfig.incrementalUpdateInterval);
     
+    // 8. Timer de alertas
     setInterval(() => App.Alerts.checkAllAlerts(), 5000);
-    
-    setInterval(() => App.CacheEngine.cleanup(), 600000);
-    
+
+    // 9. Mobile menu toggle
     document.getElementById('mobile-menu-toggle').addEventListener('click', function() {
         const controls = document.getElementById('header-controls');
         controls.classList.toggle('hidden');
         controls.classList.toggle('flex');
     });
-},
 
-// Fallback se o novo método falhar
-fallbackInitialization: async function() {
-    console.warn('Usando inicialização de fallback...');
-    await this.preloadAllOHLC();
-    App.UI.tables();
+    // 10. Inicializar alertas
+    App.Alerts.renderAlertsPanel();
     
-    const ws = new WebSocket(BINANCE_WS);
-    ws.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        data.forEach(t => {
-            const symbol = t.s.toUpperCase();
-            if (!App.State.tokens.includes(symbol)) return;
-            App.State.marketData[symbol.toLowerCase()] = { 
-                symbol: symbol.toLowerCase(), 
-                lastPrice: parseFloat(t.c), 
-                priceChangePercent: parseFloat(t.P), 
-                highPrice: parseFloat(t.h), 
-                lowPrice: parseFloat(t.l), 
-                volume: parseFloat(t.v) 
-            };
-            App.UI.updateTokenCard(symbol);
-        });
-    };
-    App.State.ws = ws;
-},
-
-// Funções auxiliares
-delay: function(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-},
-
-isElementInViewport: function(symbol) {
-    const card = document.querySelector(`.card[data-symbol="${symbol}"]`);
-    if (!card) return false;
+    // 11. Salvar cache periodicamente
+    setInterval(() => App.Core.savePersistentCache(), 60000); // Salvar a cada 1 minuto
     
-    const rect = card.getBoundingClientRect();
-    return (
-        rect.top >= -100 &&
-        rect.left >= 0 &&
-        rect.bottom <= (window.innerHeight + 200) &&
-        rect.right <= (window.innerWidth)
-    );
+    document.getElementById('last-update').innerText = new Date().toLocaleTimeString();
 },
                 
                 refreshData: () => { 
-                    // Refresh otimizado
-refreshData: function() { 
-    this.loadBasicDataFast();
+    App.Core.optimizedPreloadOHLC(); 
     document.getElementById('last-update').innerText = new Date().toLocaleTimeString(); 
 },
-                                              
-                fetchOHLC: async function(symbol, interval = "1m", limit = 500) {
-                    try {
-                        const r = await fetch(`${BINANCE_REST}?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`);
-                        const j = await r.json();
-                        return j.map(k => ({ 
-                            time: k[0], 
-                            open: parseFloat(k[1]), 
-                            high: parseFloat(k[2]), 
-                            low: parseFloat(k[3]), 
-                            close: parseFloat(k[4]), 
-                            volume: parseFloat(k[5]) 
-                        }));
-                    } catch (err) { 
-                        console.error(`Erro ao buscar OHLC para ${symbol}:`, err);
-                        return []; 
-                    }
+
+incrementalRefreshData: () => {
+    // Apenas atualiza dados incrementalmente, sem recarregar tudo
+    App.State.tokens.forEach(symbol => {
+        App.State.timeframes.forEach(tf => { 
+            App.Core.incrementalUpdateOHLC(symbol, tf); 
+        });
+    });
+    document.getElementById('last-update').innerText = new Date().toLocaleTimeString(); 
+},
+                
+                startWebSocket: function() {
+                    const ws = new WebSocket(BINANCE_WS);
+                    ws.onopen = () => { console.log("🟢 WebSocket conectado."); };
+                    ws.onerror = () => { setTimeout(App.Core.startWebSocket, 2000); };
+                    ws.onclose = () => { setTimeout(App.Core.startWebSocket, 2000); };
+                    ws.onmessage = (event) => {
+                        const data = JSON.parse(event.data);
+                        data.forEach(t => {
+                            const symbol = t.s.toUpperCase();
+                            if (!App.State.tokens.includes(symbol)) return;
+                            App.State.marketData[symbol.toLowerCase()] = { 
+                                symbol: symbol.toLowerCase(), 
+                                lastPrice: parseFloat(t.c), 
+                                priceChangePercent: parseFloat(t.P), 
+                                highPrice: parseFloat(t.h), 
+                                lowPrice: parseFloat(t.l), 
+                                volume: parseFloat(t.v) 
+                            };
+                            App.UI.updateTokenCard(symbol);
+                            App.Alerts.checkAlerts(symbol, parseFloat(t.c));
+                        });
+                    };
+                    App.State.ws = ws;
                 },
+                
+                fetchOHLC: async function(symbol, interval = "1h", limit = null) {
+    try {
+        const actualLimit = limit || App.State.perfConfig.candlesPerTF;
+        const r = await fetch(`${BINANCE_REST}?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${actualLimit}`);
+        const j = await r.json();
+        return j.map(k => ({ 
+            time: k[0], 
+            open: parseFloat(k[1]), 
+            high: parseFloat(k[2]), 
+            low: parseFloat(k[3]), 
+            close: parseFloat(k[4]), 
+            volume: parseFloat(k[5]) 
+        }));
+    } catch (err) { 
+        console.error(`Erro ao buscar OHLC para ${symbol}:`, err);
+        return []; 
+    }
+},
                 
                 loadAllOHLC: async function(symbol) {
-                    if (!App.State.ohlcData[symbol]) App.State.ohlcData[symbol] = {};
-                    for (let tf of App.State.timeframes) { 
-                        App.State.ohlcData[symbol][tf] = await App.Core.fetchOHLC(symbol, tf, 500); 
-                    }
-                },
+    if (!App.State.ohlcData[symbol]) App.State.ohlcData[symbol] = {};
+    
+    // Carregar timeframes em paralelo com limite de concorrência
+    const timeframesToLoad = App.State.timeframes;
+    const maxConcurrent = App.State.perfConfig.maxConcurrentRequests;
+    
+    for (let i = 0; i < timeframesToLoad.length; i += maxConcurrent) {
+        const batch = timeframesToLoad.slice(i, i + maxConcurrent);
+        const promises = batch.map(tf => 
+            App.Core.fetchOHLC(symbol, tf, App.State.perfConfig.candlesPerTF)
+                .then(data => {
+                    App.State.ohlcData[symbol][tf] = data;
+                    return { tf, data };
+                })
+        );
+        
+        await Promise.all(promises);
+    }
+},
                 
-                preloadAllOHLC: async function() {
-                    for (let token of App.State.tokens) {
-                        await App.Core.loadAllOHLC(token.toUpperCase());
-                    }
-                    App.State.tokens.forEach(symbol => { 
-                        App.State.timeframes.forEach(tf => { 
-                            App.Indicators.updateIndicators(symbol.toLowerCase(), tf); 
-                        }); 
-                    });
-                },
+                optimizedPreloadOHLC: async function() {
+    console.log("🚀 Carregamento otimizado de OHLC iniciado");
+    
+    // Verificar se temos dados em cache para cada token
+    const tokensToLoad = [];
+    
+    for (let token of App.State.tokens) {
+        const symbol = token.toUpperCase();
+        const hasCache = App.State.ohlcData[symbol] && 
+                        Object.keys(App.State.ohlcData[symbol]).length > 0;
+        
+        if (!hasCache) {
+            tokensToLoad.push(symbol);
+        }
+    }
+    
+    if (tokensToLoad.length === 0) {
+        console.log("✅ Todos os dados já estão em cache, usando cache existente");
+        // Apenas atualizar indicadores com dados existentes
+        App.State.tokens.forEach(symbol => { 
+            App.State.timeframes.forEach(tf => { 
+                App.Indicators.updateIndicators(symbol.toLowerCase(), tf); 
+            }); 
+        });
+        return;
+    }
+    
+    // Carregar tokens em paralelo com limite de concorrência
+    const maxConcurrent = App.State.perfConfig.maxConcurrentRequests;
+    
+    for (let i = 0; i < tokensToLoad.length; i += maxConcurrent) {
+        const batch = tokensToLoad.slice(i, i + maxConcurrent);
+        const promises = batch.map(symbol => App.Core.loadAllOHLC(symbol));
+        
+        await Promise.all(promises);
+        console.log(`✅ Batch ${i/maxConcurrent + 1} carregado: ${batch.join(', ')}`);
+    }
+    
+    // Atualizar indicadores para todos os tokens
+    App.State.tokens.forEach(symbol => { 
+        App.State.timeframes.forEach(tf => { 
+            App.Indicators.updateIndicators(symbol.toLowerCase(), tf); 
+        }); 
+    });
+    
+    console.log("🚀 Carregamento otimizado de OHLC concluído");
+},
+
+// ===== MÉTODOS DE CACHE PERSISTENTE =====
+
+loadPersistentCache: async function() {
+    try {
+        const cacheKey = `cryptopanel_cache_${App.State.cacheVersion}`;
+        const cachedData = localStorage.getItem(cacheKey);
+        
+        if (cachedData) {
+            const parsed = JSON.parse(cachedData);
+            const now = Date.now();
+            
+            // Verificar se o cache é válido (não expirou)
+            if (parsed.timestamp && (now - parsed.timestamp) < App.State.cacheTTL) {
+                App.State.ohlcData = parsed.ohlcData || {};
+                App.State.indicatorsData = parsed.indicatorsData || {};
+                console.log("✅ Cache persistente carregado");
+                return true;
+            } else {
+                console.log("⚠️ Cache expirado, ignorando");
+                localStorage.removeItem(cacheKey);
+            }
+        }
+    } catch (error) {
+        console.error("Erro ao carregar cache:", error);
+    }
+    return false;
+},
+
+savePersistentCache: function() {
+    try {
+        const cacheData = {
+            timestamp: Date.now(),
+            ohlcData: App.State.ohlcData,
+            indicatorsData: App.State.indicatorsData,
+            version: App.State.cacheVersion
+        };
+        
+        const cacheKey = `cryptopanel_cache_${App.State.cacheVersion}`;
+        localStorage.setItem(cacheKey, JSON.stringify(cacheData));
+        
+        // Limitar tamanho do cache (manter apenas as últimas 3 versões)
+        for (let i = 0; i < 10; i++) {
+            const oldKey = `cryptopanel_cache_v1.${i}`;
+            if (oldKey !== cacheKey) {
+                localStorage.removeItem(oldKey);
+            }
+        }
+        
+        console.log("💾 Cache salvo com sucesso");
+        return true;
+    } catch (error) {
+        console.error("Erro ao salvar cache:", error);
+        return false;
+    }
+},
+
+// Método para limpar cache
+clearPersistentCache: function() {
+    const cacheKey = `cryptopanel_cache_${App.State.cacheVersion}`;
+    localStorage.removeItem(cacheKey);
+    console.log("🧹 Cache limpo");
+},
                 
                 incrementalUpdateOHLC: async function(symbol, tf) {
                     const url = `${BINANCE_REST}?symbol=${symbol.toUpperCase()}&interval=${tf}&limit=3`;
@@ -2845,7 +2431,12 @@ Alerts: {
                                     <div class="tip-label">Interpretação</div>
                                     <p class="tip-val text-justify">${d.interp||'-'}</p>
                                 </div>
-                                ${d.example ? `<div class="mt-3"><div class="tip-label">Exemplo Prático</div><p class="tip-val">${d.example}</p></div>` : ''}
+                                ${fibPrice && fibPrice !== '--' ? `
+<div class="mt-3">
+    <div class="tip-label">Preço do Projeto</div>
+    <p class="tip-val">USDT ${fibPrice}</p>
+</div>
+` : ''}
                             </div>
                             <div class="flex-1 min-w-[250px] lg:pl-6">
                                 <div class="bg-brand-900/20 border border-brand-500/30 p-4 rounded-lg shadow-inner">
@@ -3099,96 +2690,231 @@ Alerts: {
     if (!val) return;
     
     const symbol = val.endsWith('USDT') ? val : val + 'USDT';
-    
     if (App.State.tokens.includes(symbol)) { 
         alert('Token já na lista.'); 
         return; 
     }
     
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 3000);
+        // Validar token na Binance
+        const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
+        const data = await res.json();
         
-        const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`, {
-            signal: controller.signal
-        });
-        
-        clearTimeout(timeout);
-        
-        if (res.ok) {
+        if (data.symbol) {
+            // Adicionar token à lista
             App.State.tokens.push(symbol);
             localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
             
-            App.Core.loadSingleTokenFast(symbol).then(result => {
-                if (result.success) {
-                    App.UI.grid();
-                    setTimeout(() => {
-                        App.Core.loadTokenOHLCBackground(symbol);
-                    }, 500);
-                }
+            // Carregar dados do token sem recarregar a página
+            input.value = '';
+            input.focus();
+            
+            // Mostrar feedback visual
+            const originalColor = input.style.borderColor;
+            input.style.borderColor = '#10b981';
+            setTimeout(() => input.style.borderColor = originalColor, 1000);
+            
+            // Carregar dados do novo token
+            await App.Core.loadAllOHLC(symbol);
+            
+            // Atualizar indicadores
+            App.State.timeframes.forEach(tf => {
+                App.Indicators.updateIndicators(symbol.toLowerCase(), tf);
             });
             
-            input.value = '';
-        } else {
-            alert('Token não encontrado na Binance.');
+            // Atualizar UI sem recarregar
+            App.UI.grid();
+            App.UI.tables();
+            
+            // Feedback ao usuário
+            console.log(`✅ Token ${symbol} adicionado com sucesso`);
+            
+            // Iniciar monitoramento WebSocket
+            if (App.State.ws && App.State.ws.readyState === WebSocket.OPEN) {
+                // O WebSocket já está ouvindo todos os símbolos via !ticker@arr
+                // Apenas garantir que os dados sejam processados
+                App.State.marketData[symbol.toLowerCase()] = {
+                    symbol: symbol.toLowerCase(),
+                    lastPrice: parseFloat(data.price),
+                    priceChangePercent: 0,
+                    highPrice: 0,
+                    lowPrice: 0,
+                    volume: 0
+                };
+            }
+            
+        } else { 
+            alert('Token não encontrado na Binance.'); 
         }
     } catch (e) { 
-        if (e.name === 'AbortError') {
-            alert('Timeout: token não pôde ser validado.');
-        } else {
-            alert('Erro de validação: ' + e.message);
-        }
+        console.error('Erro ao adicionar token:', e);
+        alert('Erro de validação. Verifique o símbolo do token.'); 
     }
 },
                 
                 rem: (t) => {
-                    App.State.tokens = App.State.tokens.filter(x=>x!==t);
-                    localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
-                    location.reload();
-                },
+    if (!confirm(`Remover ${t} do monitoramento?`)) return;
+    
+    // Remover token da lista
+    App.State.tokens = App.State.tokens.filter(x => x !== t);
+    localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
+    
+    // Remover dados do token da memória
+    const tLower = t.toLowerCase();
+    delete App.State.marketData[tLower];
+    delete App.State.ohlcData[t];
+    delete App.State.indicatorsData[tLower];
+    delete App.State.fiboData[t];
+    
+    // Remover alertas relacionados
+    App.State.alerts = App.State.alerts.filter(alert => alert.symbol !== t);
+    App.Alerts.saveToStorage();
+    App.Alerts.renderAlertsPanel();
+    
+    // Atualizar UI sem recarregar
+    App.UI.grid();
+    App.UI.tables();
+    
+    // Salvar cache atualizado
+    App.Core.savePersistentCache();
+    
+    console.log(`🗑️ Token ${t} removido com sucesso`);
+    
+    // Feedback visual
+    const card = document.querySelector(`.card[data-symbol="${t}"]`);
+    if (card) {
+        card.style.opacity = '0.5';
+        card.style.transform = 'translateX(100px)';
+        setTimeout(() => {
+            App.UI.grid();
+            App.UI.tables();
+        }, 300);
+    }
+},
                 
-                addBatch: () => {
-                    const textarea = document.getElementById('batch-tokens');
-                    const tokens = textarea.value.trim().toUpperCase().split('\n');
-                    let added = 0;
-                    
-                    tokens.forEach(token => {
-                        token = token.trim();
-                        if (!token) return;
-                        
-                        const symbol = token.endsWith('USDT') ? token : token + 'USDT';
-                        if (!App.State.tokens.includes(symbol)) {
-                            App.State.tokens.push(symbol);
-                            added++;
-                        }
+                addBatch: async () => {
+    const textarea = document.getElementById('batch-tokens');
+    const tokens = textarea.value.trim().toUpperCase().split('\n');
+    let added = 0;
+    let failed = 0;
+    const results = [];
+    
+    // Validar tokens em lote
+    for (let token of tokens) {
+        token = token.trim();
+        if (!token) continue;
+        
+        const symbol = token.endsWith('USDT') ? token : token + 'USDT';
+        
+        if (App.State.tokens.includes(symbol)) {
+            results.push({ symbol, status: 'duplicate' });
+            continue;
+        }
+        
+        try {
+            // Validar token na Binance
+            const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
+            const data = await res.json();
+            
+            if (data.symbol) {
+                App.State.tokens.push(symbol);
+                added++;
+                results.push({ symbol, status: 'success' });
+                
+                // Carregar dados do token em background
+                App.Core.loadAllOHLC(symbol).then(() => {
+                    App.State.timeframes.forEach(tf => {
+                        App.Indicators.updateIndicators(symbol.toLowerCase(), tf);
                     });
-                    
-                    if (added > 0) {
-                        localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
-                        alert(`${added} tokens adicionados com sucesso!`);
-                        location.reload();
-                    } else {
-                        alert('Nenhum token novo foi adicionado.');
-                    }
-                },
-                
-                removeSelected: () => {
-                    const checkboxes = document.querySelectorAll('#settings-tokens-list .token-checkbox:checked');
-                    if (checkboxes.length === 0) {
-                        alert('Selecione pelo menos um token para remover.');
-                        return;
-                    }
-                    
-                    const tokensToRemove = Array.from(checkboxes).map(cb => cb.value);
-                    App.State.tokens = App.State.tokens.filter(t => !tokensToRemove.includes(t));
-                    localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
-                    
-                    App.Settings.renderTokensList();
                     App.UI.grid();
                     App.UI.tables();
-                    
-                    alert(`${tokensToRemove.length} tokens removidos com sucesso!`);
-                }
+                });
+                
+            } else {
+                failed++;
+                results.push({ symbol, status: 'invalid' });
+            }
+        } catch (e) {
+            failed++;
+            results.push({ symbol, status: 'error' });
+        }
+        
+        // Delay para não sobrecarregar a API
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    
+    if (added > 0) {
+        localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
+        
+        // Feedback detalhado
+        let message = `${added} token(s) adicionados com sucesso!\n`;
+        if (failed > 0) {
+            message += `${failed} token(s) falharam na validação.\n\n`;
+            message += 'Detalhes:\n';
+            results.forEach(r => {
+                if (r.status === 'success') message += `✅ ${r.symbol}\n`;
+                else if (r.status === 'invalid') message += `❌ ${r.symbol} (inválido)\n`;
+                else if (r.status === 'error') message += `⚠️ ${r.symbol} (erro)\n`;
+                else if (r.status === 'duplicate') message += `📌 ${r.symbol} (já existe)\n`;
+            });
+        }
+        
+        alert(message);
+        textarea.value = '';
+        
+        // Atualizar UI
+        App.UI.grid();
+        App.UI.tables();
+        
+        // Salvar cache
+        App.Core.savePersistentCache();
+        
+    } else {
+        alert('Nenhum token novo foi adicionado. Verifique os símbolos.');
+    }
+},
+                
+                removeSelected: () => {
+    const checkboxes = document.querySelectorAll('#settings-tokens-list .token-checkbox:checked');
+    if (checkboxes.length === 0) {
+        alert('Selecione pelo menos um token para remover.');
+        return;
+    }
+    
+    if (!confirm(`Remover ${checkboxes.length} token(s) selecionado(s)?`)) return;
+    
+    const tokensToRemove = Array.from(checkboxes).map(cb => cb.value);
+    
+    // Remover tokens da lista
+    App.State.tokens = App.State.tokens.filter(t => !tokensToRemove.includes(t));
+    localStorage.setItem('holder_tokens', JSON.stringify(App.State.tokens));
+    
+    // Remover dados da memória
+    tokensToRemove.forEach(t => {
+        const tLower = t.toLowerCase();
+        delete App.State.marketData[tLower];
+        delete App.State.ohlcData[t];
+        delete App.State.indicatorsData[tLower];
+        delete App.State.fiboData[t];
+    });
+    
+    // Remover alertas relacionados
+    App.State.alerts = App.State.alerts.filter(alert => 
+        !tokensToRemove.includes(alert.symbol)
+    );
+    App.Alerts.saveToStorage();
+    App.Alerts.renderAlertsPanel();
+    
+    // Atualizar UI
+    App.Settings.renderTokensList();
+    App.UI.grid();
+    App.UI.tables();
+    
+    // Salvar cache
+    App.Core.savePersistentCache();
+    
+    alert(`${tokensToRemove.length} token(s) removido(s) com sucesso!`);
+}
             },
 
             // 12. SETTINGS
@@ -3234,54 +2960,22 @@ Alerts: {
             }
         };
 
-        // =============================================================================
-// INICIALIZAÇÃO FINAL
-// =============================================================================
-
-// Configurar callbacks para atualizações OHLC
-App.Core.onOHLCUpdate((s, tf) => {
-    App.UI.updateTokenCard(s.toUpperCase());
-    App.Fibonacci.analyze(s.toLowerCase(), tf);
-    App.UI.tables();
-});
-
-// Inicializar quando DOM estiver pronto
-document.addEventListener('DOMContentLoaded', () => {
-    // Iniciar aplicação
-    App.Core.init();
-    
-    // Event listeners otimizados
-    document.getElementById('refreshData').addEventListener('click', () => {
-        App.Core.refreshData();
-        // Feedback visual
-        const icon = document.querySelector('#refreshData i');
-        icon.classList.add('rotate-180');
-        setTimeout(() => icon.classList.remove('rotate-180'), 500);
-    });
-    
-    document.getElementById('openSettings').addEventListener('click', App.Settings.openModal);
-    
-    // Busca otimizada com debounce
-    let searchTimeout;
-    document.getElementById('searchToken').addEventListener('input', (e) => {
-        clearTimeout(searchTimeout);
-        searchTimeout = setTimeout(() => {
-            const term = e.target.value.toUpperCase();
-            document.querySelectorAll('.card').forEach(card => {
-                const symbol = card.dataset.symbol;
-                card.style.display = symbol.includes(term) ? 'flex' : 'none';
+        // Inicialização
+        App.Core.onOHLCUpdate((s, tf) => {
+            App.UI.updateTokenCard(s.toUpperCase());
+            App.Fibonacci.analyze(s.toLowerCase(), tf);
+            App.UI.tables();
+        });
+        
+        document.addEventListener('DOMContentLoaded', () => {
+            App.Core.init();
+            document.getElementById('refreshData').addEventListener('click', App.Core.refreshData);
+            document.getElementById('openSettings').addEventListener('click', App.Settings.openModal);
+            document.getElementById('searchToken').addEventListener('input', (e) => {
+                const term = e.target.value.toUpperCase();
+                document.querySelectorAll('.card').forEach(c => c.style.display = c.dataset.symbol.includes(term) ? 'flex' : 'none');
             });
-        }, 150);
-    });
-    
-    // Inicializar alertas
-    App.Alerts.renderAlertsPanel();
-});
-
-// Service Worker para cache offline (opcional)
-if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(console.error);
-}
+        });
     </script>
 </body>
 </html>
